@@ -14,10 +14,15 @@ on:
         required: false
         default: 'development'
       openxr_tag:
-        description: 'KhronosGroup/OpenXR-SDK git tag'
+        description: 'KhronosGroup/OpenXR-SDK git tag, or "submodule" to use repo-pinned renderer/externals/openxr-sdk'
         type: string
         required: false
-        default: 'release-1.1.65'
+        default: 'submodule'
+      vr_dev:
+        description: 'Build with -DRYGT_VR_DEV=ON (enables RYGT_TEST_RACE, autodrive, carsweep for VR shader precompilation)'
+        type: boolean
+        required: false
+        default: false
       parallel_jobs:
         description: 'Ninja parallel compile jobs (default: 4)'
         type: string
@@ -42,12 +47,14 @@ jobs:
           INPUT_REPO: ${{ inputs.rygt_repo }}
           INPUT_REF: ${{ inputs.rygt_ref }}
           INPUT_OPENXR: ${{ inputs.openxr_tag }}
+          INPUT_VR_DEV: ${{ inputs.vr_dev }}
           INPUT_JOBS: ${{ inputs.parallel_jobs }}
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = if ("$env:INPUT_REPO".Trim()) { "$env:INPUT_REPO".Trim() } else { 'RyGT-Team/RyGT' }
           $ref = if ("$env:INPUT_REF".Trim()) { "$env:INPUT_REF".Trim() } else { 'development' }
-          $openxr = if ("$env:INPUT_OPENXR".Trim()) { "$env:INPUT_OPENXR".Trim() } else { 'release-1.1.65' }
+          $openxr = if ("$env:INPUT_OPENXR".Trim()) { "$env:INPUT_OPENXR".Trim() } else { 'submodule' }
+          $vrDev = if ("$env:INPUT_VR_DEV".Trim().ToLowerInvariant() -eq 'true') { 'true' } else { 'false' }
           $jobs = if ("$env:INPUT_JOBS".Trim()) { "$env:INPUT_JOBS".Trim() } else { '4' }
           if ($repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw "Invalid repo: $repo" }
           if ($ref -notmatch '^[A-Za-z0-9._/-]+$') { throw "Invalid ref: $ref" }
@@ -63,16 +70,29 @@ jobs:
           if ($LASTEXITCODE) { throw 'RyGT checkout failed' }
           $sha = (& git -C C:/r rev-parse HEAD).Trim()
           $shortSha = $sha.Substring(0, 8)
-          Write-Host "Checked out $repo @ $ref ($sha)"
+          Write-Host "Checked out $repo @ $ref ($sha), vr_dev=$vrDev"
 
-          git clone --depth=1 --branch $openxr https://github.com/KhronosGroup/OpenXR-SDK C:/openxr
-          if ($LASTEXITCODE) { throw "Failed to clone OpenXR-SDK @ $openxr" }
+          $hasOpenXrSubmodule = (Test-Path 'C:/r/.gitmodules') -and ((Get-Content -Raw 'C:/r/.gitmodules') -match 'renderer/externals/openxr-sdk')
+          $useSubmodule = ($openxr -eq 'submodule') -and $hasOpenXrSubmodule
+          if ($useSubmodule) {
+            Write-Host 'Using repo-pinned OpenXR SDK submodule (renderer/externals/openxr-sdk)'
+            $openxrMode = 'submodule'
+          } else {
+            if ($openxr -eq 'submodule') { $openxr = 'release-1.1.65' }
+            git clone --depth=1 --branch $openxr https://github.com/KhronosGroup/OpenXR-SDK C:/openxr
+            if ($LASTEXITCODE) { throw "Failed to clone OpenXR-SDK @ $openxr" }
+            $openxrMode = $openxr
+          }
 
+          $artifactPrefix = if ($vrDev -eq 'true') { 'rygt-vrdev' } else { 'rygt-vr' }
           "RYGT_REPO=$repo" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "RYGT_REF=$ref" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "RYGT_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "RYGT_SHORT_SHA=$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "OPENXR_TAG=$openxr" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OPENXR_MODE=$openxrMode" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "USE_SUBMODULE=$($useSubmodule.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VR_DEV=$vrDev" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ARTIFACT_NAME=$artifactPrefix-libSceVideoOut-$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PARALLEL_JOBS=$jobs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build Release renderer with OpenXR
@@ -82,26 +102,42 @@ jobs:
           Set-Location C:/r
           $script = 'ci/build-windows.ps1'
           $old = "'-DSHADGT_RYTY_GPU=ON',"
-          $new = "'-DSHADGT_RYTY_GPU=ON','-DRYGT_OPENXR_SDK=C:/openxr',"
+          $extra = @("'-DSHADGT_RYTY_GPU=ON'")
+          if ($env:USE_SUBMODULE -ne 'true') {
+            $extra += "'-DRYGT_OPENXR_SDK=C:/openxr'"
+          }
+          if ($env:VR_DEV -eq 'true') {
+            $extra += "'-DRYGT_VR_DEV=ON'"
+          }
+          $new = ($extra -join ',') + ','
           $text = Get-Content -Raw $script
-          if (!$text.Contains($old)) { throw 'Build script changed; cannot inject RYGT_OPENXR_SDK' }
+          if (!$text.Contains($old)) { throw 'Build script changed; cannot inject CMake flags' }
           $text = $text.Replace($old, $new)
           if ($text.Contains("'--parallel','2'")) {
             $text = $text.Replace("'--parallel','2'", "'--parallel','$env:PARALLEL_JOBS'")
           }
           Set-Content -LiteralPath $script -Value $text -Encoding utf8
+          Write-Host "Injected CMake flags: $new"
 
           . ./ci/setup-hosted-windows.ps1
           & ./ci/build-windows.ps1 -Target Renderer -Flavor Release
 
-      - name: Verify OpenXR symbols and stage artifact
+      - name: Verify OpenXR/VR_DEV symbols and stage artifact
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $file = 'C:/r/artifacts/renderer/libSceVideoOut.prx'
           if (!(Test-Path $file)) { throw 'libSceVideoOut.prx missing' }
-          if (!(Select-String -LiteralPath $file -Pattern 'xrWaitFrame' -SimpleMatch -Quiet)) {
+          $raw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file))
+          if (!$raw.Contains('xrWaitFrame')) {
             throw 'OpenXR VR code (xrWaitFrame) not found in libSceVideoOut.prx'
+          }
+          if ($env:VR_DEV -eq 'true') {
+            foreach ($sym in @('RYGT_TEST_RACE', 'SHADGT_VR_DEV_ALL_TRACKS', 'SHADGT_VR_TEST')) {
+              if (!$raw.Contains($sym)) {
+                throw "RYGT_VR_DEV symbol ($sym) not found in libSceVideoOut.prx"
+              }
+            }
           }
           $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
           $size = (Get-Item $file).Length
@@ -112,7 +148,8 @@ jobs:
             "repo: $env:RYGT_REPO"
             "ref: $env:RYGT_REF"
             "commit: $env:RYGT_SHA"
-            "openxr_sdk: $env:OPENXR_TAG"
+            "openxr_sdk: $env:OPENXR_MODE"
+            "vr_dev: $env:VR_DEV"
             "file: libSceVideoOut.prx"
             "size_bytes: $size"
             "sha256: $hash"
@@ -121,7 +158,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rygt-vr-libSceVideoOut-${{ env.RYGT_SHORT_SHA }}
+          name: ${{ env.ARTIFACT_NAME }}
           path: C:/out
           if-no-files-found: error
           retention-days: 30
